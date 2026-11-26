@@ -129,6 +129,69 @@ def _strict_feasible_voronoi(
     raise RuntimeError(f"严格可行 LP 异常状态 {res.status}: {res.message}")
 
 
+def possible_nearest_boards(
+    box: List[List[float]], coords: np.ndarray, eps: float = 1e-7
+) -> List[Tuple[int, np.ndarray]]:
+    """枚举闭区间盒子内所有“可能成为最近板”的板（LP 判定，不逐点采样）。
+
+    最近板规则：欧氏距离最小，同距取 board_id 较小者。coords 的行必须按
+    board_id 升序排列（下标序即编号序）。
+
+    候选板 i 胜出的条件展开为线性半空间
+        2 (p_k - p_i) . x <= ||p_k||^2 - ||p_i||^2  （对所有 k != i）
+    等距面按编号小者胜，因此分两阶段判定：
+      1) 严格 LP：所有约束右端收紧绝对 eps，存在严格内点则 i 在盒内确有
+         胜出区域，LP 解夹回盒子后用 nearest_board 复核；
+      2) 严格 LP 不可行时再跑闭半空间 LP：仅当等距面上可行、且该面按平局
+         规则确实归 i（nearest_board 复核通过）时才接受，从而排除“只在
+         与编号更小的板等距的面上出现”的假候选。
+    返回 [(下标, 复核点 Lab), ...]，按下标升序。
+    """
+    n = coords.shape[0]
+    a_box, b_box = _box_constraints(box)
+    bounds = [(lo, hi) for lo, hi in box]
+    results: List[Tuple[int, np.ndarray]] = []
+
+    def _lp(rhs_shift: float) -> Optional[np.ndarray]:
+        rows: List[np.ndarray] = []
+        rhs: List[float] = []
+        for k in range(n):
+            if k == i:
+                continue
+            rows.append(2.0 * (coords[k] - coords[i]))
+            rhs.append(
+                float(np.sum(coords[k] ** 2) - np.sum(coords[i] ** 2)) - rhs_shift
+            )
+        aub = np.vstack([np.asarray(rows, dtype=float), a_box]) if rows else a_box
+        bub = (
+            np.concatenate([np.asarray(rhs, dtype=float), b_box]) if rhs else b_box
+        )
+        res = linprog(
+            c=np.zeros(3), A_ub=aub, b_ub=bub, bounds=bounds, method="highs"
+        )
+        if res.status == 0 and res.x is not None:
+            return res.x
+        if res.status == 2:
+            return None
+        raise RuntimeError(
+            f"possible_nearest_boards LP 异常状态 {res.status}: {res.message}"
+        )
+
+    for i in range(n):
+        point = _lp(eps)  # 先找严格内点
+        if point is None:
+            point = _lp(0.0)  # 再看等距面上是否按平局规则归 i
+        if point is None:
+            continue
+        # 夹回盒子消除数值漂移，再按真实距离+平局规则复核
+        point = np.array(
+            [min(max(float(point[k]), box[k][0]), box[k][1]) for k in range(3)]
+        )
+        if nearest_board(point, coords) == i:
+            results.append((i, point))
+    return results
+
+
 def analyze_box(
     box: List[List[float]],
     old_coords: np.ndarray,
